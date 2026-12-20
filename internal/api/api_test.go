@@ -576,13 +576,33 @@ func TestCORSDisabledByDefault(t *testing.T) {
 	assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
 }
 
+func TestRouteNotFound(t *testing.T) {
+	t.Parallel()
+
+	h := newServer(t, stellartest.NewFake(t))
+	for _, target := range []string{"/missing", "/v1/missing"} {
+		rec := do(t, h, http.MethodGet, target, "", nil)
+		assert.Equal(t, http.StatusNotFound, rec.Code, target)
+		assert.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"), target)
+		assert.JSONEq(t, `{"error":"route not found"}`, rec.Body.String(), target)
+	}
+}
+
 func TestMethodNotAllowed(t *testing.T) {
 	t.Parallel()
 
 	h := newServer(t, stellartest.NewFake(t))
-
-	rec := do(t, h, http.MethodGet, "/v1/simulate", "", nil)
-	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+	for _, tc := range []struct{ method, target, allow string }{
+		{http.MethodGet, "/v1/simulate", http.MethodPost},
+		{http.MethodPost, "/healthz", http.MethodGet},
+		{http.MethodPost, "/v1/inspect/example", http.MethodGet},
+	} {
+		rec := do(t, h, tc.method, tc.target, "", nil)
+		assert.Equal(t, http.StatusMethodNotAllowed, rec.Code, tc.target)
+		assert.Equal(t, tc.allow, rec.Header().Get("Allow"), tc.target)
+		assert.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"), tc.target)
+		assert.JSONEq(t, `{"error":"method not allowed"}`, rec.Body.String(), tc.target)
+	}
 }
 
 func TestChecksEndpoint(t *testing.T) {

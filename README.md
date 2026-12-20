@@ -1374,7 +1374,8 @@ run sequentially; split larger batches or use the CLI.
 | 200 | The probe ran. **Read `success` / `ok` in the body for the verdict.** |
 | 400 | Bad input — malformed contract id, bad argument, unknown durability |
 | 401 | `API_TOKEN` is set and the bearer token is missing or wrong |
-| 404 | No such route |
+| 404 | No such route. The body is `{"error":"route not found"}`. |
+| 405 | The route exists but does not accept this method. The body is `{"error":"method not allowed"}` and `Allow` lists the accepted methods. |
 | 502 | Upstream RPC failed |
 | 503 | `/readyz` only: the RPC endpoint is unreachable, unhealthy, or on another network |
 

@@ -141,6 +141,19 @@ func New(opts Options) *Server {
 		r.Use(cors(opts.CORSOrigins))
 	}
 
+	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusNotFound, errors.New("route not found"))
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, req *http.Request) {
+		// A custom 405 replaces chi's default handler, including its Allow header.
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			if r.Match(chi.NewRouteContext(), method, req.URL.EscapedPath()) {
+				w.Header().Add("Allow", method)
+			}
+		}
+		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+	})
+
 	// /healthz stays outside the authenticated /v1 subtree on purpose: a
 	// liveness probe should not need a credential to prove the process is up.
 	r.Get("/healthz", s.handleLiveness)
