@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -115,6 +118,15 @@ building one. It must hold a single InvokeHostFunction operation.
 
 ` + argHelp,
 		Args: func(cmd *cobra.Command, args []string) error {
+			if repeat < 1 {
+				return fmt.Errorf("--repeat must be at least 1, got %d", repeat)
+			}
+			if decimals < 0 {
+				return fmt.Errorf("--decimals must be non-negative, got %d", decimals)
+			}
+			if err := validateHeadroom(headroom); err != nil {
+				return err
+			}
 			if envelope != "" || envelopeFile != "" {
 				if envelope != "" && envelopeFile != "" {
 					return fmt.Errorf("give --envelope or --envelope-file, not both")
@@ -124,6 +136,11 @@ building one. It must hold a single InvokeHostFunction operation.
 				}
 				if baselinePath != "" || maxIncrease != "" || repeat > 1 || maxSpread != "" || compareWith != "" {
 					return fmt.Errorf("--envelope cannot be combined with --baseline, --max-increase, --repeat, --max-spread or --compare")
+				}
+				for _, name := range []string{"source", "headroom", "decimals"} {
+					if cmd.Flags().Changed(name) {
+						return fmt.Errorf("--%s has no effect on an envelope simulation, so it cannot be combined with --envelope or --envelope-file", name)
+					}
 				}
 				return nil
 			}
@@ -182,9 +199,6 @@ building one. It must hold a single InvokeHostFunction operation.
 
 			var decimalsPtr *int
 			if cmd.Flags().Changed("decimals") {
-				if decimals < 0 {
-					return fmt.Errorf("--decimals must be non-negative")
-				}
 				decimalsPtr = &decimals
 			}
 
@@ -309,6 +323,9 @@ func parseMaxIncrease(s string, hasBaseline bool) (*float64, error) {
 	if err != nil {
 		return nil, fmt.Errorf("expected a percentage, got %q", s)
 	}
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return nil, fmt.Errorf("expected a finite percentage, got %q", s)
+	}
 	if value < 0 {
 		return nil, fmt.Errorf("a percentage cannot be negative, got %q", s)
 	}
@@ -318,6 +335,19 @@ func parseMaxIncrease(s string, hasBaseline bool) (*float64, error) {
 // formatPercent renders a percentage threshold.
 func formatPercent(v float64) string {
 	return fmt.Sprintf("%g%%", v)
+}
+
+// validateHeadroom rejects a headroom percentage that is negative or not
+// finite. Either would otherwise silently fall back to the default, or make
+// every comparison false, disabling the warning it configures.
+func validateHeadroom(v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return fmt.Errorf("--headroom must be a finite percentage, got %v", v)
+	}
+	if v < 0 {
+		return fmt.Errorf("--headroom cannot be negative, got %v", v)
+	}
+	return nil
 }
 
 // parseMaxSpread parses the --max-spread threshold.
@@ -338,6 +368,9 @@ func parseMaxSpread(s string, repeat int) (*float64, error) {
 	value, err := strconv.ParseFloat(trimmed, 64)
 	if err != nil {
 		return nil, fmt.Errorf("expected a percentage, got %q", s)
+	}
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return nil, fmt.Errorf("expected a finite percentage, got %q", s)
 	}
 	if value < 0 {
 		return nil, fmt.Errorf("a percentage cannot be negative, got %q", s)
@@ -567,6 +600,15 @@ instead of hiding in the log. --json and --quiet suppress them.`,
 			return cobra.ExactArgs(1)(cmd, args)
 		},
 		RunE: func(cmd *cobra.Command, args []string) (err error) {
+			if concurrency < 1 {
+				return fmt.Errorf("--concurrency must be at least 1, got %d", concurrency)
+			}
+			if checkTimeout < 0 {
+				return fmt.Errorf("--check-timeout must not be negative, got %s", checkTimeout)
+			}
+			if err := validateHeadroom(checkHeadroom); err != nil {
+				return err
+			}
 			if err := checkQuietConflicts(quiet, opts.jsonOut, reportPath); err != nil {
 				return err
 			}
@@ -969,6 +1011,7 @@ token shorter than 16 characters is rejected at startup.`,
 			defer cleanup()
 
 			log := opts.cfg.Logger(os.Stderr)
+			warnIfPlaintext(log, opts.cfg.HTTPAddr, opts.cfg.HTTPTLSCert != "", opts.cfg.APIToken != "")
 			server := api.New(api.Options{
 				Prober:             p,
 				Addr:               opts.cfg.HTTPAddr,
@@ -994,6 +1037,43 @@ token shorter than 16 characters is rejected at startup.`,
 	cmd.Flags().StringVar(&apiToken, "api-token", "",
 		fmt.Sprintf("require this bearer token on /v1 routes, overriding %s", config.EnvAPIToken))
 	return cmd
+}
+
+// isLoopbackAddr reports whether a listen address only accepts connections
+// from the local machine. An empty or unspecified host (":8080",
+// "0.0.0.0:8080", "[::]:8080") listens on every interface, and a hostname
+// other than "localhost" is treated as reachable: resolving it here could
+// disagree with what the listener binds, and a false "loopback" would hide
+// the warning that matters.
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// warnIfPlaintext logs a warning when serve would accept plain HTTP from
+// beyond the local machine. Without TLS, every request and response crosses
+// the network unencrypted, and with API_TOKEN set the bearer token does too,
+// so anyone on the path can read it and replay it. This is a warning rather
+// than a refusal: a TLS-terminating proxy or a private network in front of
+// SoroProbe (the Docker image binds :8080 for exactly that) is a legitimate
+// setup the process cannot see.
+func warnIfPlaintext(log *slog.Logger, addr string, tlsConfigured, tokenConfigured bool) {
+	if tlsConfigured || isLoopbackAddr(addr) {
+		return
+	}
+	msg := "serving plaintext HTTP on a non-loopback address; requests and responses are unencrypted on the network"
+	if tokenConfigured {
+		msg = "serving plaintext HTTP on a non-loopback address; the API_TOKEN bearer token is sent in the clear and can be captured and replayed"
+	}
+	log.Warn(msg, "addr", addr,
+		"fix", "set --tls-cert and --tls-key (HTTP_TLS_CERT, HTTP_TLS_KEY), terminate TLS in a proxy in front, or bind 127.0.0.1")
 }
 
 func newVersionCmd() *cobra.Command {
